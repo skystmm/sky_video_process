@@ -63,6 +63,17 @@ GEMINI_DURATION = os.getenv("VOX_GEMINI_DURATION", "5")  # seconds, 3..10 or emp
 GEMINI_CONCURRENCY = int(os.getenv("VOX_GEMINI_CONCURRENCY", "3"))
 GEMINI_CONTACT_SHEET = os.getenv("VOX_GEMINI_CONTACT_SHEET", "1") != "0"
 
+# Volcano Ark (火山方舟) Doubao-Seedance async image-to-video (provider "seedance").
+SEEDANCE_API_KEY = os.getenv("VOX_SEEDANCE_API_KEY", "")
+SEEDANCE_BASE_URL = os.getenv(
+    "VOX_SEEDANCE_BASE_URL", "https://ark.cn-beijing.volces.com/api/v3")
+SEEDANCE_MODEL = os.getenv(
+    "VOX_SEEDANCE_MODEL", "doubao-seedance-1-0-pro-250528")
+SEEDANCE_DURATION = os.getenv("VOX_SEEDANCE_DURATION", "5")  # seconds
+SEEDANCE_RESOLUTION = os.getenv("VOX_SEEDANCE_RESOLUTION", "")
+SEEDANCE_POLL_INTERVAL = float(os.getenv("VOX_SEEDANCE_POLL_INTERVAL", "5"))
+SEEDANCE_DEADLINE = float(os.getenv("VOX_SEEDANCE_DEADLINE", "600"))
+
 # Image generation. Providers:
 #   agnes     Agnes Image 2.1 Flash (tier-based size, $0/image currently)
 #   openai    Any OpenAI-compatible /images/generations (SiliconFlow FLUX, etc.)

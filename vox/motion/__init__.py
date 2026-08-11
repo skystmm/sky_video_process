@@ -6,17 +6,23 @@ Built-in:
   kenburns  ffmpeg zoompan over a still (free, default)
   layered   Pillow keyframe compositor (auto-selected for layered scenes)
   i2v       AI image-to-video via any OpenAI-style async endpoint
+  seedance  Volcano Ark Doubao-Seedance async i2v
+  gemini    Gemini Omni Flash synchronous Interactions API i2v
 """
 from .base import MotionProvider, MotionRequest  # noqa: F401
 from .kenburns_provider import KenBurnsProvider
 from .layered_provider import LayeredProvider
 from .i2v_provider import I2VProvider
+from .seedance_provider import SeedanceProvider
+from .gemini_provider import GeminiOmniProvider
 
 
 PROVIDERS = {
     "kenburns": KenBurnsProvider,
     "layered": LayeredProvider,
     "i2v": I2VProvider,
+    "seedance": SeedanceProvider,
+    "gemini": GeminiOmniProvider,
 }
 
 

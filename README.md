@@ -90,24 +90,32 @@ Motion 阶段也用 provider 模式（见 [vox/motion/](vox/motion/)），通过
 # 默认：ffmpeg zoompan Ken Burns（免费、无网络）
 VOX_MOTION_PROVIDER=kenburns
 
-# AI 图生视频：任何 OpenAI 风格的异步 submit/poll 端点
-# （Gemini Omni Flash / Kling / Seedance 等，视平台支持）
+# 火山方舟 Doubao-Seedance（异步 submit/poll）
+VOX_MOTION_PROVIDER=seedance
+VOX_SEEDANCE_API_KEY=...
+VOX_SEEDANCE_MODEL=doubao-seedance-1-0-pro-250528
+
+# Gemini Omni Flash（同步 Interactions API，需 pip install google-genai）
+VOX_MOTION_PROVIDER=gemini
+GEMINI_API_KEY=...
+
+# 通用：任何 OpenAI 风格的异步 submit/poll 端点（Kling 等，视平台支持）
 VOX_MOTION_PROVIDER=i2v
 VOX_VIDEO_API_KEY=sk-...
 VOX_VIDEO_BASE_URL=https://api.example.com/v1
-VOX_VIDEO_MODEL=google/gemini-omni-flash/image-to-video
+VOX_VIDEO_MODEL=...
 VOX_VIDEO_CLIP_DUR=5
 ```
 
-`layered` provider（Pillow 关键帧合成器）会在场景声明 `layers`、`background` 或 `image_prompt` 时自动选用，不需要手动指定。
+`layered` provider（Pillow 关键帧合成器）会在场景声明 `layers`、`background` 或 `image_prompt` 时自动选用，不需要手动指定。`seedance`/`gemini`/`i2v` 都是图生视频：管线先用 Agnes/FLUX 等生成静态画面，再交给 AI 模型做成动态片段，最后混入旁白并裁切到场景时长。
 
 `script.yaml` 场景可选字段：
 
 ```yaml
-motion_provider: i2v       # 覆盖全局；kenburns|layered|i2v
-camera_move: push_in       # i2v/kenburns: static|push_in|pull_out|pan|tilt|parallax
-motion_prompt: "..."       # i2v 专用：覆盖自动生成的 motion prompt
-element_motion: "..."      # i2v 专用：补充元素运动描述
+motion_provider: seedance  # 覆盖全局；kenburns|layered|i2v|seedance|gemini
+camera_move: push_in       # 图生视频/kenburns: static|push_in|pull_out|pan|tilt|parallax
+motion_prompt: "..."       # 覆盖自动生成的 motion prompt
+element_motion: "..."      # 补充元素运动描述
 ```
 
 加新 motion backend：在 `vox/motion/` 下建文件，继承 `MotionProvider` 实现 `render(MotionRequest) -> Path`，设置 `needs_still`（是否需要管线先生成静态 PNG），然后在 `vox/motion/__init__.py` 的 `PROVIDERS` 注册。

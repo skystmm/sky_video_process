@@ -2166,6 +2166,458 @@ def _render_measure(sheet, d, layer, elapsed, w, h, a, accent_col, style=None):
                    fill=(255, 255, 255, la))
 
 
+def _render_sweep(sheet, d, layer, elapsed, w, h, a, accent_col, style=None):
+    """A diagonal light sheen that sweeps across the frame once.
+
+    x,y:     ignored (travels across whole frame)
+    value:   band width as fraction of the frame diagonal (default 0.18)
+    size:    number of streaks (default 1)
+    A soft bright band moves top-left -> bottom-right; useful as a transition
+    punctuation or a "gloss pass" over a focal element.
+    """
+    from PIL import ImageFilter
+    at = layer.at
+    dur = layer.dur or 0.9
+    t = elapsed - at
+    if t < -0.05 or t > dur:
+        return
+    p = min(1.0, max(0.0, t / dur))
+    band_w = (layer.value if layer.value is not None else 0.18) * math.hypot(w, h)
+    n = max(1, int(layer.size) if layer.size else 1)
+    # Travel along a diagonal unit vector.
+    diag = math.hypot(w, h)
+    ux, uy = w / diag, h / diag
+    # Center of the band sweeps from -0.5 to 1.5 along the diagonal.
+    cx = w * (-0.4 + 1.8 * p)
+    cy = h * (-0.4 + 1.8 * p)
+    overlay = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    od = ImageDraw.Draw(overlay)
+    for k in range(n):
+        offset = (k - (n - 1) / 2) * band_w * 0.5
+        # Build a long thin quad perpendicular to the travel direction.
+        nx, ny = -uy, ux  # perpendicular
+        half = band_w * (0.5 + k * 0.12)
+        length = diag * 1.4
+        a0 = int(120 * a * math.sin(p * math.pi))
+        col = layer.color or (255, 255, 255)
+        pts = [
+            (cx + nx * half + ux * -length + offset * nx,
+             cy + ny * half + uy * -length + offset * ny),
+            (cx + nx * half + ux * length + offset * nx,
+             cy + ny * half + uy * length + offset * ny),
+            (cx - nx * half + ux * length + offset * nx,
+             cy - ny * half + uy * length + offset * ny),
+            (cx - nx * half + ux * -length + offset * nx,
+             cy - ny * half + uy * -length + offset * ny),
+        ]
+        od.polygon(pts, fill=(col[0], col[1], col[2], a0))
+    overlay = overlay.filter(ImageFilter.GaussianBlur(radius=band_w * 0.25))
+    sheet.alpha_composite(overlay)
+
+
+def _render_badge(sheet, d, layer, elapsed, w, h, a, accent_col, style=None):
+    """A notification-style numbered badge that pops in with a bounce.
+
+    x,y:     center as fractions (default 0.85,0.15)
+    value:   number to display (default 1)
+    size:    badge radius as fraction of min(w,h) (default 0.035)
+    text:    overrides the number (e.g. "NEW")
+    """
+    if elapsed < layer.at - 0.05:
+        return
+    p = ease_out_back(min(1.0, max(0.0, (elapsed - layer.at) / (layer.dur or 0.5))))
+    if p <= 0:
+        return
+    cx = w * (layer.x if layer.x is not None else 0.85)
+    cy = h * (layer.y if layer.y is not None else 0.15)
+    R = (layer.size if layer.size is not None else 0.035) * min(w, h) * p
+    col = layer.color or accent_col
+    alpha = int(255 * a)
+    d.ellipse([cx - R, cy - R, cx + R, cy + R],
+              fill=(col[0], col[1], col[2], alpha))
+    label = layer.text if layer.text else str(int(layer.value) if layer.value is not None else 1)
+    fs = max(8, int(R * 1.05))
+    f = _font(fs, bold=True, style=style)
+    tb = d.textbbox((0, 0), label, font=f)
+    tw, th = tb[2] - tb[0], tb[3] - tb[1]
+    # Auto-contrast: pick white/dark based on the badge color luminance.
+    lum = 0.299 * col[0] + 0.587 * col[1] + 0.114 * col[2]
+    fg = (20, 20, 20, alpha) if lum > 140 else (255, 255, 255, alpha)
+    d.text((cx - tw / 2 - tb[0], cy - th / 2 - tb[1]), label, font=f, fill=fg)
+
+
+def _render_meter(sheet, d, layer, elapsed, w, h, a, accent_col, style=None):
+    """A single horizontal metric bar that fills left-to-right.
+
+    x,y:     top-left as fractions (default 0.5,0.7)
+    value:   fill fraction 0..1 (default 0.7)
+    size:    bar width as fraction of w (default 0.34)
+    text:    label shown to the left of the track; final value (%) at right end.
+    A track and a fill that eases in, with an end-cap tick at the target.
+    """
+    if elapsed < layer.at - 0.05:
+        return
+    p = ease_out(min(1.0, max(0.0, (elapsed - layer.at) / (layer.dur or 0.8))))
+    if p <= 0:
+        return
+    bar_w = (layer.size if layer.size is not None else 0.34) * w
+    bar_h = max(8, int(h * 0.018))
+    x0 = w * (layer.x if layer.x is not None else 0.5) - bar_w / 2
+    y0 = h * (layer.y if layer.y is not None else 0.70)
+    target = max(0.0, min(1.0, layer.value if layer.value is not None else 0.7))
+    col = layer.color or accent_col
+    alpha = int(255 * a)
+    radius = bar_h // 2
+    track_box = [x0, y0, x0 + bar_w, y0 + bar_h]
+    d.rounded_rectangle(track_box, radius=radius,
+                        fill=(col[0], col[1], col[2], int(45 * a)))
+    fill_w = bar_w * target * p
+    if fill_w > 1:
+        d.rounded_rectangle([x0, y0, x0 + fill_w, y0 + bar_h],
+                            radius=radius,
+                            fill=(col[0], col[1], col[2], alpha))
+    # Left label.
+    if layer.text:
+        f = _font(max(8, int(bar_h * 1.5)), bold=True, style=style)
+        tb = d.textbbox((0, 0), layer.text, font=f)
+        d.text((x0, y0 - (tb[3] - tb[1]) - bar_h * 0.4), layer.text,
+               font=f, fill=(255, 255, 255, alpha))
+    # Right value.
+    val_txt = f"{int(round(target * 100))}%"
+    fv = _font(max(8, int(bar_h * 1.4)), bold=True, style=style)
+    vb = d.textbbox((0, 0), val_txt, font=fv)
+    d.text((x0 + bar_w - (vb[2] - vb[0]),
+            y0 - (vb[3] - vb[1]) - bar_h * 0.4),
+           val_txt, font=fv, fill=(col[0], col[1], col[2], alpha))
+
+
+def _render_speech(sheet, d, layer, elapsed, w, h, a, accent_col, style=None):
+    """A rounded speech-bubble with a tail that pops in.
+
+    x,y:     anchor (tail tip) as fractions (default 0.5,0.5)
+    value:   bubble width as fraction of w (default 0.28)
+    size:    bubble height as fraction of h (default 0.12)
+    text:    message inside the bubble (wrapped to fit).
+    The bubble scales/bounces in over dur; tail points back to (x,y).
+    """
+    if elapsed < layer.at - 0.05:
+        return
+    in_dur = layer.dur or 0.5
+    p = ease_out_back(min(1.0, max(0.0, (elapsed - layer.at) / in_dur)))
+    if p <= 0:
+        return
+    # Hold then fade so the bubble doesn't linger over later elements.
+    since = elapsed - layer.at
+    hold, fade = 1.1, 0.4
+    if since > in_dur + hold:
+        vis = max(0.0, 1.0 - (since - in_dur - hold) / fade)
+        if vis <= 0:
+            return
+        a = a * vis
+    ax = w * (layer.x if layer.x is not None else 0.5)
+    ay = h * (layer.y if layer.y is not None else 0.5)
+    bw = (layer.value if layer.value is not None else 0.28) * w * p
+    bh = (layer.size if layer.size is not None else 0.12) * h * p
+    # Place bubble above the anchor, offset to one side so the tail reads.
+    bx0 = ax - bw * 0.5
+    by0 = ay - bh - h * 0.04 * p
+    bx1 = bx0 + bw
+    by1 = by0 + bh
+    col = layer.color or (255, 255, 255)
+    alpha = int(255 * a)
+    radius = max(4, int(bh * 0.18))
+    # Bubble fill (assume light bubble; if a dark color is given use it as-is).
+    lum = 0.299 * col[0] + 0.587 * col[1] + 0.114 * col[2]
+    fill_col = (col[0], col[1], col[2], alpha)
+    d.rounded_rectangle([bx0, by0, bx1, by1], radius=radius, fill=fill_col)
+    # Tail: triangle from bottom of bubble to the anchor point.
+    tail_w = max(6, bh * 0.28)
+    tail_top_y = by1 - 1
+    tip_x = ax
+    tip_y = ay
+    base_l = ax - tail_w * 0.5
+    base_r = ax + tail_w * 0.5
+    d.polygon([(base_l, tail_top_y), (base_r, tail_top_y), (tip_x, tip_y)],
+              fill=fill_col)
+    # Text.
+    if layer.text and bw > 20 and bh > 14:
+        fg = (20, 20, 20, alpha) if lum > 140 else (255, 255, 255, alpha)
+        fs = max(8, int(h * 0.026 * p))
+        f = _font(fs, bold=False, style=style)
+        pad = bw * 0.10
+        inner_w = bw - pad * 2
+        # Simple CJK/Latin wrapping.
+        words = _wave_tokenize(layer.text)
+        lines, cur = [], ""
+        for tk in words:
+            trial = cur + tk
+            if d.textlength(trial, font=f) <= inner_w:
+                cur = trial
+            else:
+                if cur:
+                    lines.append(cur)
+                cur = tk
+        if cur:
+            lines.append(cur)
+        line_h = fs * 1.25
+        total_h = line_h * len(lines)
+        ty = by0 + (bh - total_h) / 2
+        for ln in lines:
+            d.text((bx0 + pad, ty), ln, font=f, fill=fg)
+            ty += line_h
+
+
+def _render_check(sheet, d, layer, elapsed, w, h, a, accent_col, style=None):
+    """A circled check/cross marker that strokes itself in.
+
+    x,y:     center as fractions (default 0.5,0.5)
+    value:   radius as fraction of min(w,h) (default 0.05)
+    text:    "x"/"cross"/"no" draws an X (decline); anything else a check.
+    The ring draws first, then the glyph strokes in.
+    """
+    if elapsed < layer.at - 0.05:
+        return
+    p = min(1.0, max(0.0, (elapsed - layer.at) / (layer.dur or 0.6)))
+    if p <= 0:
+        return
+    cx = w * (layer.x if layer.x is not None else 0.5)
+    cy = h * (layer.y if layer.y is not None else 0.5)
+    R = (layer.value if layer.value is not None else 0.05) * min(w, h)
+    col = layer.color or accent_col
+    alpha = int(255 * a)
+    lw = max(3, int(R * 0.14))
+    ring_p = min(1.0, p / 0.5)
+    # Ring via arc sweeping full circle.
+    end = 360.0 * ease_out(ring_p)
+    d.arc([cx - R, cy - R, cx + R, cy + R], start=-90, end=-90 + end,
+          fill=(col[0], col[1], col[2], alpha), width=lw)
+    glyph_p = min(1.0, max(0.0, (p - 0.4) / 0.6))
+    if glyph_p <= 0:
+        return
+    is_cross = (layer.text or "").strip().lower() in ("x", "cross", "no", "false")
+    if is_cross:
+        # X: two diagonal strokes, second starts after the first is ~half.
+        gap = R * 0.42
+        segs = [
+            [(cx - gap, cy - gap), (cx + gap, cy + gap)],
+            [(cx + gap, cy - gap), (cx - gap, cy + gap)],
+        ]
+        for si, (p0, p1) in enumerate(segs):
+            sp = min(1.0, max(0.0, glyph_p * 2 - si))
+            if sp <= 0:
+                continue
+            ex = p0[0] + (p1[0] - p0[0]) * ease_out(sp)
+            ey = p0[1] + (p1[1] - p0[1]) * ease_out(sp)
+            d.line([p0, (ex, ey)],
+                   fill=(col[0], col[1], col[2], alpha), width=lw)
+    else:
+        # Checkmark: two segments (short down-left, long up-right).
+        a0 = (cx - R * 0.42, cy + R * 0.02)
+        a1 = (cx - R * 0.10, cy + R * 0.36)
+        a2 = (cx + R * 0.46, cy - R * 0.30)
+        seg1_p = min(1.0, glyph_p / 0.45)
+        ex = a0[0] + (a1[0] - a0[0]) * ease_out(seg1_p)
+        ey = a0[1] + (a1[1] - a0[1]) * ease_out(seg1_p)
+        d.line([a0, (ex, ey)], fill=(col[0], col[1], col[2], alpha), width=lw)
+        seg2_p = min(1.0, max(0.0, (glyph_p - 0.45) / 0.55))
+        if seg2_p > 0:
+            ex2 = a1[0] + (a2[0] - a1[0]) * ease_out(seg2_p)
+            ey2 = a1[1] + (a2[1] - a1[1]) * ease_out(seg2_p)
+            d.line([a1, (ex2, ey2)], fill=(col[0], col[1], col[2], alpha), width=lw)
+
+
+def _render_sparkline(sheet, d, layer, elapsed, w, h, a, accent_col, style=None):
+    """A small trend line that draws itself left-to-right from `text` values.
+
+    x,y:     top-left as fractions (default 0.5,0.7)
+    value:   width as fraction of w (default 0.26)
+    size:    height as fraction of h (default 0.08)
+    text:    comma/space-separated numbers, e.g. "37,44,53,61,69,78,82".
+    The polyline draws in progressively; end dot pops in at the finish.
+    """
+    if elapsed < layer.at - 0.05:
+        return
+    p = min(1.0, max(0.0, (elapsed - layer.at) / (layer.dur or 1.0)))
+    if p <= 0:
+        return
+    raw = layer.text or ""
+    vals = [float(v) for v in re.findall(r"-?\d+(?:\.\d+)?", raw)]
+    if len(vals) < 2:
+        return
+    box_w = (layer.value if layer.value is not None else 0.26) * w
+    box_h = (layer.size if layer.size is not None else 0.08) * h
+    x0 = w * (layer.x if layer.x is not None else 0.5) - box_w / 2
+    y0 = h * (layer.y if layer.y is not None else 0.70)
+    vmin, vmax = min(vals), max(vals)
+    span = (vmax - vmin) or 1.0
+    n = len(vals)
+    pts = []
+    for i, v in enumerate(vals):
+        px = x0 + box_w * i / (n - 1)
+        py = y0 + box_h * (1.0 - (v - vmin) / span)
+        pts.append((px, py))
+    col = layer.color or accent_col
+    alpha = int(255 * a)
+    lw = max(2, int(box_h * 0.10))
+    # Draw the polyline up to progress fraction along x.
+    upto = p * (n - 1)
+    whole = int(upto)
+    frac = upto - whole
+    draw_pts = list(pts[: whole + 1])
+    if whole < n - 1:
+        p0, p1 = pts[whole], pts[whole + 1]
+        draw_pts.append((p0[0] + (p1[0] - p0[0]) * frac,
+                         p0[1] + (p1[1] - p0[1]) * frac))
+    if len(draw_pts) >= 2:
+        d.line(draw_pts, fill=(col[0], col[1], col[2], alpha), width=lw,
+               joint="curve")
+    # End dot once fully drawn.
+    if p >= 0.98:
+        ex, ey = pts[-1]
+        r = max(3, lw * 1.4)
+        d.ellipse([ex - r, ey - r, ex + r, ey + r],
+                  fill=(col[0], col[1], col[2], alpha))
+
+
+def _render_progress(sheet, d, layer, elapsed, w, h, a, accent_col, style=None):
+    """A thin progress bar along a screen edge, filling over a duration.
+
+    x:       horizontal anchor/left as fraction (default 0 = full-width strip)
+    y:       vertical position as fraction of h (default 0.97 = near bottom)
+    value:   bar thickness as fraction of h (default 0.006)
+    size:    bar width as fraction of w when x is set (default 0.30)
+    The fill sweeps left-to-right across the layer's dur; useful as a
+    scene-time / "loading" indicator.
+    """
+    if elapsed < layer.at - 0.05:
+        return
+    dur = layer.dur or 1.0
+    p = min(1.0, max(0.0, (elapsed - layer.at) / dur))
+    thick = (layer.value if layer.value is not None else 0.006) * h
+    col = layer.color or accent_col
+    alpha = int(255 * a)
+    if layer.x is not None:
+        bar_w = (layer.size if layer.size is not None else 0.30) * w
+        x0 = w * layer.x
+        y0 = h * (layer.y if layer.y is not None else 0.5) - thick / 2
+    else:
+        bar_w = w
+        x0 = 0.0
+        y0 = h * (layer.y if layer.y is not None else 0.97)
+    # Track.
+    d.rectangle([x0, y0, x0 + bar_w, y0 + thick],
+                fill=(col[0], col[1], col[2], int(55 * a)))
+    # Fill.
+    d.rectangle([x0, y0, x0 + bar_w * ease_out(p), y0 + thick],
+                fill=(col[0], col[1], col[2], alpha))
+
+
+def _render_quote(sheet, d, layer, elapsed, w, h, a, accent_col, style=None):
+    """A large decorative opening quotation mark that scales/fades in.
+
+    x,y:     top-left anchor of the mark as fractions (default 0.06,0.10)
+    value:   mark size as fraction of h (default 0.16)
+    text:    glyph to draw (default the curly opening quote ").
+    Signals a pull-quote; pair with a body/quote line.
+    """
+    if elapsed < layer.at - 0.05:
+        return
+    p = ease_out_back(min(1.0, max(0.0, (elapsed - layer.at) / (layer.dur or 0.6))))
+    if p <= 0:
+        return
+    mark = layer.text if layer.text else "“"
+    fs = int((layer.value if layer.value is not None else 0.16) * h * p)
+    f = _font(max(8, fs), bold=True, style=style)
+    x0 = w * (layer.x if layer.x is not None else 0.06)
+    y0 = h * (layer.y if layer.y is not None else 0.10)
+    col = layer.color or accent_col
+    alpha = int(230 * a * min(1.0, p * 1.3))
+    d.text((x0, y0), mark, font=f, fill=(col[0], col[1], col[2], alpha))
+
+
+def _render_rec(sheet, d, layer, elapsed, w, h, a, accent_col, style=None):
+    """A blinking "live" indicator: red dot + label.
+
+    x,y:     top-left of the chip as fractions (default 0.06,0.06)
+    value:   chip height as fraction of h (default 0.034)
+    text:    label shown after the dot (default "LIVE")
+    The dot pulses on a ~1s duty cycle for the layer's whole window.
+    """
+    at = layer.at
+    dur = layer.dur or 3.0
+    if elapsed < at - 0.05 or elapsed > at + dur:
+        return
+    p = ease_out(min(1.0, max(0.0, (elapsed - at) / 0.25)))
+    if p <= 0:
+        return
+    chip_h = (layer.value if layer.value is not None else 0.034) * h
+    x0 = w * (layer.x if layer.x is not None else 0.06)
+    y0 = h * (layer.y if layer.y is not None else 0.06)
+    label = layer.text if layer.text else "LIVE"
+    fs = max(8, int(chip_h * 0.55))
+    f = _font(fs, bold=True, style=style)
+    tb = d.textbbox((0, 0), label, font=f)
+    tw, th = tb[2] - tb[0], tb[3] - tb[1]
+    pad = chip_h * 0.35
+    dot_r = chip_h * 0.16
+    box_w = dot_r * 2 + pad * 0.7 + tw + pad
+    box_h = chip_h
+    col = layer.color or (225, 60, 50)
+    alpha = int(255 * a * p)
+    radius = int(chip_h * 0.3)
+    d.rounded_rectangle([x0, y0, x0 + box_w, y0 + box_h], radius=radius,
+                        fill=(18, 18, 18, int(210 * a * p)))
+    # Blinking dot.
+    blink = 0.45 + 0.55 * (0.5 + 0.5 * math.sin((elapsed - at) * 2 * math.pi / 1.0))
+    cx = x0 + pad + dot_r
+    cy = y0 + box_h / 2
+    d.ellipse([cx - dot_r, cy - dot_r, cx + dot_r, cy + dot_r],
+              fill=(col[0], col[1], col[2], int(alpha * blink)))
+    d.text((cx + dot_r + pad * 0.7, cy - th / 2 - tb[1]), label, font=f,
+           fill=(255, 255, 255, alpha))
+
+
+def _render_divider(sheet, d, layer, elapsed, w, h, a, accent_col, style=None):
+    """A centered horizontal rule that expands from the middle, with a label.
+
+    x,y:     center as fractions (default 0.5,0.5)
+    value:   line length as fraction of w (default 0.40)
+    size:    line thickness in px (default 3)
+    text:    optional label centered on top of the line.
+    """
+    if elapsed < layer.at - 0.05:
+        return
+    p = ease_out(min(1.0, max(0.0, (elapsed - layer.at) / (layer.dur or 0.6))))
+    if p <= 0:
+        return
+    cx = w * (layer.x if layer.x is not None else 0.5)
+    cy = h * (layer.y if layer.y is not None else 0.5)
+    length = (layer.value if layer.value is not None else 0.40) * w * p
+    lw = max(1, int(layer.size) if layer.size else 3)
+    col = layer.color or accent_col
+    alpha = int(255 * a)
+    d.line([(cx - length / 2, cy), (cx + length / 2, cy)],
+           fill=(col[0], col[1], col[2], alpha), width=lw)
+    # Center diamond/tick.
+    ts = lw * 2.6
+    d.polygon([(cx, cy - ts), (cx + ts, cy), (cx, cy + ts), (cx - ts, cy)],
+              fill=(col[0], col[1], col[2], alpha))
+    if layer.text:
+        lab_p = min(1.0, max(0.0, (p - 0.4) / 0.5))
+        if lab_p > 0:
+            fs = max(8, int(h * 0.024))
+            f = _font(fs, bold=True, style=style)
+            tb = d.textbbox((0, 0), layer.text, font=f)
+            tw, th = tb[2] - tb[0], tb[3] - tb[1]
+            la = int(255 * a * lab_p)
+            # Erase a gap behind the label.
+            d.rectangle([cx - tw / 2 - 8, cy - th / 2 - 2,
+                         cx + tw / 2 + 8, cy + th / 2 + 2],
+                        fill=(10, 10, 10, int(230 * a * lab_p)))
+            d.text((cx - tw / 2 - tb[0], cy - th / 2 - tb[1]), layer.text,
+                   font=f, fill=(255, 255, 255, la))
+
+
 def render_frame(bg: Image.Image, layers: list[Layer], elapsed: float,
                  w: int, h: int, ken_burns_zoom: float = 1.0,
                  darken: float | None = None, style=None) -> Image.Image:
@@ -2358,6 +2810,36 @@ def render_frame(bg: Image.Image, layers: list[Layer], elapsed: float,
 
         elif layer.kind == "measure":
             _render_measure(sheet, d, layer, elapsed, w, h, a, accent_col, style)
+
+        elif layer.kind == "sweep":
+            _render_sweep(sheet, d, layer, elapsed, w, h, a, accent_col, style)
+
+        elif layer.kind == "badge":
+            _render_badge(sheet, d, layer, elapsed, w, h, a, accent_col, style)
+
+        elif layer.kind == "meter":
+            _render_meter(sheet, d, layer, elapsed, w, h, a, accent_col, style)
+
+        elif layer.kind == "speech":
+            _render_speech(sheet, d, layer, elapsed, w, h, a, accent_col, style)
+
+        elif layer.kind == "check":
+            _render_check(sheet, d, layer, elapsed, w, h, a, accent_col, style)
+
+        elif layer.kind == "sparkline":
+            _render_sparkline(sheet, d, layer, elapsed, w, h, a, accent_col, style)
+
+        elif layer.kind == "progress":
+            _render_progress(sheet, d, layer, elapsed, w, h, a, accent_col, style)
+
+        elif layer.kind == "quote":
+            _render_quote(sheet, d, layer, elapsed, w, h, a, accent_col, style)
+
+        elif layer.kind == "rec":
+            _render_rec(sheet, d, layer, elapsed, w, h, a, accent_col, style)
+
+        elif layer.kind == "divider":
+            _render_divider(sheet, d, layer, elapsed, w, h, a, accent_col, style)
 
         elif layer.kind == "kicker":
             f = _font(int(w * tsz("kicker", 0.024)), bold=True, style=style)
