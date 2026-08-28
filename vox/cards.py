@@ -1,3 +1,4 @@
+import math
 import textwrap
 from pathlib import Path
 from PIL import Image, ImageDraw, ImageFont
@@ -71,10 +72,40 @@ def title_card(text: str, subtitle: str = "", w: int = 0, h: int = 0,
     w, h = w or config.WIDTH, h or config.HEIGHT
     img, draw = _base(w, h, style)
     c = style.colors
+    sketch = getattr(style, "name", "") == "sketch"
     f_big = _font(int(w * 0.075), bold=True, style=style)
     f_sub = _font(int(w * 0.03), style=style)
-    _draw_centered_block(draw, text, f_big, w, h * 0.30,
-                         c["ink"], w * 0.8, line_gap=24)
+
+    if sketch:
+        # Artistic sketch title: soft shadow, ink text, hand-drawn orange
+        # wavy underline and accent dots.
+        lines = _wrap(draw, text, f_big, w * 0.84)
+        line_h = f_big.getbbox("国")[3] + 24
+        block_h = line_h * len(lines)
+        y = h * 0.30
+        for line in lines:
+            tw = draw.textlength(line, font=f_big)
+            x = (w - tw) / 2
+            draw.text((x + 5, y + 5), line, font=f_big,
+                      fill=(c["muted"][0], c["muted"][1], c["muted"][2]))
+            draw.text((x, y), line, font=f_big, fill=c["ink"])
+            # wavy hand-drawn underline
+            steps = max(20, int(tw / 14))
+            prev = None
+            for i in range(steps + 1):
+                t = i / steps
+                px = x + tw * t
+                py = y + line_h - 14 + math.sin(t * math.pi * 6) * 9
+                if prev:
+                    draw.line([prev, (px, py)], fill=c["accent"], width=5)
+                prev = (px, py)
+            # accent dot at line end
+            draw.ellipse([x + tw + 10, y, x + tw + 26, y + 16],
+                         fill=c["accent"])
+            y += line_h
+    else:
+        _draw_centered_block(draw, text, f_big, w, h * 0.30,
+                             c["ink"], w * 0.8, line_gap=24)
     if subtitle:
         _draw_centered_block(draw, subtitle, f_sub, w, h * 0.66,
                              c["muted"], w * 0.7)

@@ -37,8 +37,13 @@ Key env vars (see `vox/config.py` for the full list):
    `script.yaml`** — facts/numbers from the LLM are starting points, verify
    anything that matters.
 2. `python -m vox build build/<slug>/script.yaml`
-   Renders `build/<slug>/final.mp4`. Clips/audio are cached; delete
-   `clips/*.mp4` or `assets/*.words.json` to force re-render of a stage.
+   Renders `build/<slug>/final.mp4` and runs an automatic post-render check
+   (`vox/verify.py`) that reports: missing/silent audio track, abnormal
+   duration, and layered content placed in the bottom subtitle safe zone
+   (`y > 0.90`). Fix any reported issues before showing the video. Clips/audio
+   are cached per scene; editing the narration text (or TTS voice/rate)
+   automatically invalidates that scene's mp3 + clip (a content-hash sidecar),
+   so just re-run build. Delete `clips/scene_XX.mp4` to force a video re-render.
    Flags: `--no-subs`, `--bgm path.mp3`, `--synth-bgm`, `--style <name>`.
 3. `python -m vox styles` lists available styles under `styles/`.
 

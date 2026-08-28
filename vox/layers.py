@@ -204,6 +204,10 @@ def ease_out(t: float) -> float:
     return 1 - (1 - t) ** 3
 
 
+def ease_in_out(t: float) -> float:
+    return 2 * t * t if t < 0.5 else 1 - (-2 * t + 2) ** 2 / 2
+
+
 def ease_step(t: float, steps: int = 4) -> float:
     """Quantized 0->1 with `steps` discrete holds — stop-motion settle."""
     if steps <= 1 or t <= 0:
@@ -2618,6 +2622,256 @@ def _render_divider(sheet, d, layer, elapsed, w, h, a, accent_col, style=None):
                    font=f, fill=(255, 255, 255, la))
 
 
+def _render_grain(sheet, d, layer, elapsed, w, h, a, accent_col, style=None):
+    """Animated film grain / noise overlay.
+
+    x,y:     ignored; covers the whole frame (region cropping not needed)
+    value:   opacity 0..1 (default 0.07)
+    size:    grain coarseness — noise tile divisor (default 3.0; larger = finer)
+    A fresh deterministic noise field each frame, scaled up and tinted.
+    """
+    import random
+    at = layer.at
+    dur = layer.dur or 5.0
+    if elapsed < at - 0.05 or elapsed > at + dur:
+        return
+    strength = max(0.0, min(1.0, layer.value if layer.value is not None else 0.07))
+    coarsen = max(1.0, layer.size if layer.size is not None else 3.0)
+    tw = max(16, int(w / (coarsen * 8)))
+    th = max(16, int(h / (coarsen * 8)))
+    # Seed per frame so grain animates but is reproducible on resume.
+    seed = int((elapsed - at) * 24) & 0xFFFFFFFF
+    rng = random.Random(seed)
+    noise = bytes(rng.getrandbits(8) for _ in range(tw * th))
+    tile = Image.frombytes("L", (tw, th), noise)
+    grain = tile.resize((w, h), Image.BILINEAR)
+    tint = layer.color or (255, 255, 255)
+    overlay = Image.new("RGBA", (w, h), tint + (0,))
+    # Map noise (0..255) through a contrast curve into alpha, scaled by strength.
+    alpha = grain.point(lambda v: int(pow(v / 255.0, 1.8) * 255 * strength * a))
+    overlay.putalpha(alpha)
+    sheet.alpha_composite(overlay)
+
+
+def _render_vignette(sheet, d, layer, elapsed, w, h, a, accent_col, style=None):
+    """A dark corner/edge vignette for focus, optionally breathing.
+
+    x,y:     ignored (centered)
+    value:   strength 0..1 (default 0.6)
+    size:    inner radius as fraction of the half-diagonal (default 0.45)
+    """
+    at = layer.at
+    dur = layer.dur or 5.0
+    if elapsed < at - 0.05 or elapsed > at + dur:
+        return
+    strength = max(0.0, min(1.0, layer.value if layer.value is not None else 0.6))
+    inner = max(0.1, min(1.0, layer.size if layer.size is not None else 0.45))
+    # Radial gradient: 255 at center, 0 at edge (Pillow built-in, 256x256).
+    # Radial gradient: 255 at center, 0 at corners. Built at low resolution
+    # then upscaled for speed (Image.radial_gradient absent in some Pillow).
+    gw, gh = 96, 54
+    cxg, cyg = gw / 2, gh / 2
+    maxd = math.hypot(cxg, cyg)
+    grad_small = Image.new("L", (gw, gh))
+    gpix = grad_small.load()
+    for yy in range(gh):
+        for xx in range(gw):
+            d = math.hypot(xx - cxg, yy - cyg) / maxd
+            gpix[xx, yy] = int(max(0.0, 1.0 - d) * 255)
+    grad = grad_small.resize((w, h), Image.BILINEAR)
+    # grad is 255 at center, 0 at edge. Darken only outside `inner`: map edge
+    # distance (1 - v/255) to alpha, so corners get strength and center stays clear.
+    def _remap(v):
+        edge = 1.0 - v / 255.0
+        t = (edge - inner) / max(0.001, 1.0 - inner)
+        return int(max(0.0, min(1.0, t)) * 255)
+    mask = grad.point(_remap)
+    # Optional slow breathing.
+    pulse = 0.85 + 0.15 * (0.5 + 0.5 * math.sin((elapsed - at) * 1.2))
+    alpha = mask.point(lambda v: int(v * strength * a * pulse))
+    overlay = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    overlay.putalpha(alpha)
+    sheet.alpha_composite(overlay)
+
+
+def _bezier_point(p0, p1, p2, t):
+    mt = 1.0 - t
+    return (mt * mt * p0[0] + 2 * mt * t * p1[0] + t * t * p2[0],
+            mt * mt * p0[1] + 2 * mt * t * p1[1] + t * t * p2[1])
+
+
+def _render_trajectory(sheet, d, layer, elapsed, w, h, a, accent_col, style=None):
+    """A curved arc that draws itself in with a moving head dot.
+
+    x,y:     arc start as fractions (default 0.25,0.7)
+    value:   arc end x as fraction (default 0.75); end y defaults to y
+    size:    arc sag (bow upward) as fraction of h (default 0.20)
+    text:    optional label placed at the end of the arc after landing
+    The path eases in along a quadratic bezier; the head leaves a trail.
+    """
+    if elapsed < layer.at - 0.05:
+        return
+    p = min(1.0, max(0.0, (elapsed - layer.at) / (layer.dur or 1.0)))
+    if p <= 0:
+        return
+    sx = w * (layer.x if layer.x is not None else 0.25)
+    sy = h * (layer.y if layer.y is not None else 0.70)
+    ex = w * (layer.value if layer.value is not None else 0.75)
+    ey = sy  # horizontal trajectory; endpoints level
+    sag = (layer.size if layer.size is not None else 0.20) * h
+    cx = (sx + ex) / 2
+    cy = sy - sag
+    p0, p1, p2 = (sx, sy), (cx, cy), (ex, ey)
+    # Build points up to progress.
+    steps = max(8, int(60 * ease_out(p)))
+    pts = [_bezier_point(p0, p1, p2, i / steps * ease_out(p))
+           for i in range(steps + 1)]
+    col = layer.color or accent_col
+    alpha = int(255 * a)
+    lw = max(2, int(h * 0.004))
+    if len(pts) >= 2:
+        d.line(pts, fill=(col[0], col[1], col[2], alpha), width=lw,
+               joint="curve")
+    # Start dot and moving head.
+    head = pts[-1]
+    d.ellipse([sx - lw, sy - lw, sx + lw, sy + lw],
+              fill=(col[0], col[1], col[2], int(180 * a)))
+    hr = max(3, lw * 1.8)
+    d.ellipse([head[0] - hr, head[1] - hr, head[0] + hr, head[1] + hr],
+              fill=(col[0], col[1], col[2], alpha))
+    # End label once the arc has mostly landed.
+    if layer.text and p >= 0.92:
+        lp = min(1.0, (p - 0.92) / 0.08)
+        fs = max(8, int(h * 0.026))
+        f = _font(fs, bold=True, style=style)
+        tb = d.textbbox((0, 0), layer.text, font=f)
+        tw, th = tb[2] - tb[0], tb[3] - tb[1]
+        la = int(255 * a * lp)
+        d.text((ex + hr + 6, ey - th / 2 - tb[1]), layer.text, font=f,
+               fill=(255, 255, 255, la))
+
+
+def _render_wipe(sheet, d, layer, elapsed, w, h, a, accent_col, style=None):
+    """A hard color panel that sweeps across the frame once.
+
+    x:       wipe direction: -1 from right, +1 from left (default 1, left→right)
+    y:       ignored
+    value:   panel width as fraction of w (default 0.35)
+    size:    angle tilt in degrees (default 0)
+    Useful as a brief transition punctuation under a title entrance.
+    """
+    if elapsed < layer.at - 0.05:
+        return
+    dur = layer.dur or 0.5
+    p = min(1.0, max(0.0, (elapsed - layer.at) / dur))
+    if p <= 0 or p >= 1.0:
+        return
+    panel_w = (layer.value if layer.value is not None else 0.35) * w
+    direction = layer.x if layer.x is not None else 1.0
+    col = layer.color or accent_col
+    alpha = int(255 * a)
+    # Travel fully across; panel is wider than the frame to cover a tilt.
+    travel = w + panel_w * 2
+    if direction >= 0:
+        lead = -panel_w + travel * ease_in_out(p)
+    else:
+        lead = w + panel_w - travel * ease_in_out(p)
+    # Build as a polygon so we can tilt it.
+    tilt = math.radians(layer.size if layer.size is not None else 0.0)
+    dx = math.sin(tilt) * h
+    x0, x1 = lead, lead + panel_w
+    pts = [(x0 - dx, 0), (x1 - dx, 0), (x1 + dx, h), (x0 + dx, h)]
+    d.polygon(pts, fill=(col[0], col[1], col[2], alpha))
+
+
+def _render_timeline(sheet, d, layer, elapsed, w, h, a, accent_col, style=None):
+    """A horizontal milestone timeline: axis draws in, nodes pop sequentially.
+
+    x,y:     axis center as fractions (default 0.5, 0.82)
+    value:   axis length as fraction of w (default 0.70)
+    size:    node radius in px (default 9)
+    text:    comma/space-separated labels, e.g. "1970,1990,2010,2026"
+    """
+    if elapsed < layer.at - 0.05:
+        return
+    # Line draws over first 35% of dur; nodes stagger in over the remainder.
+    dur = layer.dur or 1.4
+    p = min(1.0, max(0.0, (elapsed - layer.at) / dur))
+    if p <= 0:
+        return
+    labels = [t.strip() for t in re.split(r"[,，、/]+", (layer.text or "")) if t.strip()]
+    if len(labels) < 2:
+        labels = labels or [""]
+    cx = w * (layer.x if layer.x is not None else 0.5)
+    cy = h * (layer.y if layer.y is not None else 0.82)
+    length = (layer.value if layer.value is not None else 0.70) * w
+    x0, x1 = cx - length / 2, cx + length / 2
+    node_r = max(4, int(layer.size) if layer.size else 9)
+    col = layer.color or accent_col
+    alpha = int(255 * a)
+    # Axis line.
+    line_p = ease_out(min(1.0, p / 0.35))
+    d.line([(x0, cy), (x0 + (x1 - x0) * line_p, cy)],
+           fill=(col[0], col[1], col[2], alpha), width=max(2, node_r // 3))
+    n = len(labels)
+    fs = max(8, int(h * 0.024))
+    f = _font(fs, bold=True, style=style)
+    for i, lab in enumerate(labels):
+        nx = x0 + length * i / max(1, n - 1)
+        # Nodes stagger in during the second half of the timeline.
+        np_ = min(1.0, max(0.0, (p - 0.30) / 0.70 * n - i))
+        if np_ <= 0:
+            continue
+        pop = ease_out_back(np_)
+        r = node_r * pop
+        is_last = i == n - 1
+        fill_col = col if is_last else (255, 255, 255)
+        d.ellipse([nx - r, cy - r, nx + r, cy + r],
+                  fill=(fill_col[0], fill_col[1], fill_col[2], alpha))
+        d.ellipse([nx - r, cy - r, nx + r, cy + r],
+                  outline=(col[0], col[1], col[2], alpha), width=max(1, node_r // 4))
+        # Label below node.
+        tb = d.textbbox((0, 0), lab, font=f)
+        tw, th = tb[2] - tb[0], tb[3] - tb[1]
+        d.text((nx - tw / 2 - tb[0], cy + node_r + fs * 0.5),
+               lab, font=f, fill=(255, 255, 255, int(255 * a * np_)))
+
+
+def _render_scalebar(sheet, d, layer, elapsed, w, h, a, accent_col, style=None):
+    """A map-style scale bar with alternating segments and a distance label.
+
+    x,y:     bottom-left anchor as fractions (default 0.06, 0.92)
+    value:   total bar length as fraction of w (default 0.16)
+    size:    bar height in px (default 7)
+    text:    distance label, e.g. "10 km" (default "")
+    """
+    if elapsed < layer.at - 0.05:
+        return
+    p = ease_out_back(min(1.0, max(0.0, (elapsed - layer.at) / (layer.dur or 0.5))))
+    if p <= 0:
+        return
+    x0 = w * (layer.x if layer.x is not None else 0.06)
+    y0 = h * (layer.y if layer.y is not None else 0.92)
+    length = (layer.value if layer.value is not None else 0.16) * w * p
+    bh = max(3, int(layer.size) if layer.size else 7)
+    alpha = int(255 * a)
+    segs = 4
+    seg_w = length / segs
+    # Outer outline, then alternating fills.
+    d.rectangle([x0, y0 - bh, x0 + length, y0],
+                outline=(255, 255, 255, alpha), width=max(1, bh // 5))
+    for i in range(segs):
+        if i % 2 == 0:
+            d.rectangle([x0 + i * seg_w, y0 - bh, x0 + (i + 1) * seg_w, y0],
+                        fill=(255, 255, 255, alpha))
+    if layer.text:
+        fs = max(8, int(h * 0.022))
+        f = _font(fs, bold=True, style=style)
+        tb = d.textbbox((0, 0), layer.text, font=f)
+        d.text((x0, y0 - bh - fs * 1.25 - tb[1]), layer.text, font=f,
+               fill=(255, 255, 255, alpha))
+
+
 def render_frame(bg: Image.Image, layers: list[Layer], elapsed: float,
                  w: int, h: int, ken_burns_zoom: float = 1.0,
                  darken: float | None = None, style=None) -> Image.Image:
@@ -2840,6 +3094,24 @@ def render_frame(bg: Image.Image, layers: list[Layer], elapsed: float,
 
         elif layer.kind == "divider":
             _render_divider(sheet, d, layer, elapsed, w, h, a, accent_col, style)
+
+        elif layer.kind == "grain":
+            _render_grain(sheet, d, layer, elapsed, w, h, a, accent_col, style)
+
+        elif layer.kind == "vignette":
+            _render_vignette(sheet, d, layer, elapsed, w, h, a, accent_col, style)
+
+        elif layer.kind == "trajectory":
+            _render_trajectory(sheet, d, layer, elapsed, w, h, a, accent_col, style)
+
+        elif layer.kind == "wipe":
+            _render_wipe(sheet, d, layer, elapsed, w, h, a, accent_col, style)
+
+        elif layer.kind == "timeline":
+            _render_timeline(sheet, d, layer, elapsed, w, h, a, accent_col, style)
+
+        elif layer.kind == "scalebar":
+            _render_scalebar(sheet, d, layer, elapsed, w, h, a, accent_col, style)
 
         elif layer.kind == "kicker":
             f = _font(int(w * tsz("kicker", 0.024)), bold=True, style=style)

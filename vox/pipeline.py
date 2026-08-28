@@ -3,7 +3,7 @@ import shutil
 import yaml
 from pathlib import Path
 from PIL import Image, ImageDraw, ImageFont
-from . import config, llm, prompts, tts, cards, charts, video, imagegen, subtitles, bgm as bgm_mod, layers, style as style_mod
+from . import config, llm, prompts, tts, cards, charts, video, imagegen, subtitles, bgm as bgm_mod, layers, style as style_mod, verify
 from . import motion as motion_pkg
 from .motion.base import MotionRequest
 
@@ -203,11 +203,34 @@ def build_video(script_path: Path, bgm_path: str | None = None,
         mp3 = assets_dir / f"scene_{i:02d}.mp3"
         words_path = assets_dir / f"scene_{i:02d}.words.json"
         if narration:
+            import hashlib
+            tts_key = hashlib.sha256(
+                f"{config.TTS_PROVIDER}|{config.TTS_VOICE}|{config.TTS_RATE}|{narration}"
+                .encode("utf-8")).hexdigest()[:16]
+            key_path = assets_dir / f"scene_{i:02d}.ttshash"
+            cached_key = key_path.read_text().strip() if key_path.exists() else ""
             if mp3.exists() and words_path.exists():
                 import json
-                data = json.loads(words_path.read_text())
-                result_words = [tts.Word(**w) for w in data]
-                print(f"        ♻️  复用配音缓存")
+                if cached_key == tts_key:
+                    data = json.loads(words_path.read_text())
+                    result_words = [tts.Word(**w) for w in data]
+                    print(f"        ♻️  复用配音缓存")
+                elif not cached_key:
+                    # Cache predates keying — trust it once, backfill the key.
+                    data = json.loads(words_path.read_text())
+                    result_words = [tts.Word(**w) for w in data]
+                    key_path.write_text(tts_key)
+                    print(f"        ♻️  复用配音缓存")
+                else:
+                    print(f"        🔁  旁白已变更，重新配音")
+                    result = tts.synthesize(narration, mp3)
+                    result_words = result.words
+                    words_path.write_text(json.dumps(
+                        [{"text": w.text, "start": w.start, "duration": w.duration}
+                         for w in result_words], ensure_ascii=False))
+                    key_path.write_text(tts_key)
+                    stale_clip = clips_dir / f"scene_{i:02d}.mp4"
+                    stale_clip.unlink(missing_ok=True)
             else:
                 result = tts.synthesize(narration, mp3)
                 result_words = result.words
@@ -215,6 +238,7 @@ def build_video(script_path: Path, bgm_path: str | None = None,
                 words_path.write_text(json.dumps(
                     [{"text": w.text, "start": w.start, "duration": w.duration}
                      for w in result_words], ensure_ascii=False))
+                key_path.write_text(tts_key)
             audio_dur = tts.duration(mp3)
             dur = audio_dur + 0.4
             for word in result_words:
@@ -290,4 +314,9 @@ def build_video(script_path: Path, bgm_path: str | None = None,
         w=w, h=h, fps=fps,
     )
     print(f"[done] {final}")
+    try:
+        problems = verify.verify_video(final, script_path=script_path)
+        verify.print_report(final, problems)
+    except Exception as e:
+        print(f"[verify] 跳过：{e}")
     return final
